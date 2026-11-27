@@ -28,6 +28,7 @@ from ..workspace import WorkspaceManager
 from .constants import ARCHIVE_SWEEP_INTERVAL_SEC, WAIT_AGE_BUMP_MIN, _TOKEN_EMA_ALPHA
 from .factory_contracts import factory_browser_required, factory_verification_text
 from .entries import RunningEntry, _IssueDebug
+from .dispatch_state import BudgetGuard
 from .executors import LegacyStageExecutor, TicketExecutor, TicketRunContext
 from .helpers import (
     _branch_hook_env,
@@ -149,6 +150,7 @@ async def _on_tick(self: Orchestrator) -> None:
         return
 
     # Fetch candidates.
+    budget_epoch = self._dispatch_state.budget_epoch()
     try:
         candidates = await self._fetch_candidates(cfg)
     except Exception as exc:
@@ -168,6 +170,7 @@ async def _on_tick(self: Orchestrator) -> None:
     for issue in candidates:
         self._blocked_rca_source_ids.discard(issue.id)
         self._history_recovery_attempted.discard(issue.id)
+    await self._release_moved_budget_guards(cfg, candidates, budget_epoch)
 
     dependency_edge_count = sum(len(issue.blocked_by) for issue in candidates)
     dependency_graph_within_bounds = (
@@ -487,6 +490,99 @@ async def _on_tick(self: Orchestrator) -> None:
     self._maybe_schedule_continuous_improvement(cfg)
 
     await self._notify_observers()
+
+
+async def _release_moved_budget_guards(
+    self: Orchestrator,
+    cfg: ServiceConfig,
+    candidates: list[Issue],
+    candidates_epoch: int,
+) -> None:
+    """Release turn-budget flags on cards an operator has since moved.
+
+    A budget stop pins the card: `_mark_budget_exhausted` persists
+    `issue_flags.budget_exhausted` and `_eligible` rejects the card on every
+    tick and every restart. The flag exists to stop automatic re-dispatch,
+    not to outlive the operator. Moving the card (`board mv`, the web API,
+    the tracker UI) is that operator decision, so once the live tracker state
+    differs from the state the flag settled in, the flag is cleared through
+    `_clear_issue_flags` and the card dispatches on its normal state rules.
+    A worker that exhausts its budget again sets a fresh flag.
+
+    Cards still in the candidate list are judged from it; a flagged card that
+    is missing from it is read by id only while its settled state is unknown
+    or it has just left the list. Reads that began before the flag was armed,
+    and reads taken while the budget handler is still parking the card, are
+    ignored so the handler's own move never counts as an operator move.
+    """
+    if not self._turn_budget_exhausted:
+        return
+    in_flight = self._in_flight_ids()
+    guards = self._dispatch_state.turn_budget_guards
+    flagged = sorted(self._turn_budget_exhausted - in_flight)
+    present = {issue.id: issue for issue in candidates if issue.id in self._turn_budget_exhausted}
+    # issue_id -> (normalized state or None when the tracker lost the card,
+    #              epoch the read began at, read came from candidates)
+    reads: dict[str, tuple[str | None, int, bool]] = {}
+    to_read: list[str] = []
+    for issue_id in flagged:
+        issue = present.get(issue_id)
+        if issue is not None:
+            reads[issue_id] = (normalize_state(issue.state), candidates_epoch, True)
+            continue
+        guard = guards.get(issue_id)
+        if guard is None or guard.state is None or guard.in_candidates:
+            to_read.append(issue_id)
+    if to_read:
+        read_epoch = self._dispatch_state.budget_epoch()
+        try:
+            fetched = await asyncio.to_thread(
+                self._tracker_call_states_by_ids, cfg, to_read
+            )
+        except Exception as exc:
+            log.warning(
+                "budget_guard_state_read_failed",
+                issue_ids=to_read,
+                error=str(exc),
+            )
+        else:
+            by_id = {issue.id: issue for issue in fetched}
+            for issue_id in to_read:
+                issue = by_id.get(issue_id)
+                state = normalize_state(issue.state) if issue is not None else None
+                reads[issue_id] = (state, read_epoch, False)
+    for issue_id, (state, read_epoch, in_candidates) in reads.items():
+        if issue_id not in self._turn_budget_exhausted or issue_id in self._running:
+            continue
+        guard = guards.setdefault(issue_id, BudgetGuard())
+        if guard.parking or read_epoch < guard.armed_epoch:
+            continue
+        guard.in_candidates = in_candidates
+        if state is None:
+            # The tracker no longer returns the card. Remember that so it is
+            # not re-read every tick; if it comes back, that is a move.
+            if guard.state is None:
+                guard.state = ""
+            continue
+        if guard.state is None:
+            guard.state = state
+            continue
+        if state == guard.state:
+            continue
+        if not self._clear_issue_flags(issue_id, budget_exhausted=True):
+            # Persisted row still set: keep the in-memory guard so the next
+            # tick retries instead of dispatching a card that a restart would
+            # block again.
+            continue
+        self._dispatch_state.release_budget_guard(issue_id)
+        issue = present.get(issue_id)
+        log.info(
+            "budget_exhausted_released",
+            issue_id=issue_id,
+            issue_identifier=issue.identifier if issue is not None else None,
+            from_state=guard.state,
+            to_state=state,
+        )
 
 
 async def _dispatch_fifo_without_schedule_projection(

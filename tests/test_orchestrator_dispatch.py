@@ -7348,6 +7348,183 @@ def test_turn_budget_exhaustion_survives_next_tick_claim_prune(monkeypatch):
     asyncio.run(_run())
 
 
+def _budget_guard_tick_harness(
+    orch: Orchestrator,
+    cfg: ServiceConfig,
+    board: dict[str, Issue],
+    dispatched: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Wire `_on_tick` to a one-card board; only active cards are candidates."""
+    active = {s.lower() for s in cfg.tracker.active_states}
+
+    async def _fetch(_cfg):
+        current = board["issue"]
+        return [current] if current.state.lower() in active else []
+
+    def _states_by_ids(_cfg, ids):
+        current = board["issue"]
+        return [current] if current.id in ids else []
+
+    async def _archive(_cfg):
+        return None
+
+    async def _no_sweep(_cfg):
+        return 0
+
+    def _dispatch(captured_issue, _cfg, *, attempt, attempt_kind=None):
+        dispatched.append(captured_issue.identifier)
+
+    monkeypatch.setattr(orch._workflow_state, "reload", lambda: (cfg, None))
+    monkeypatch.setattr(orch._workflow_state, "current", lambda: cfg)
+    # The Blocked sweeps read the live tracker; keep the tick offline.
+    monkeypatch.setattr(orch, "_auto_normalize_legacy_human_review_done", _no_sweep)
+    monkeypatch.setattr(orch, "_auto_reopen_sources_from_resolved_rcas", _no_sweep)
+    monkeypatch.setattr(orch, "_auto_recover_blocked_sources", _no_sweep)
+    monkeypatch.setattr(orch, "_fetch_candidates", _fetch)
+    monkeypatch.setattr(orch, "_tracker_call_states_by_ids", _states_by_ids)
+    monkeypatch.setattr(orch, "_archive_sweep", _archive)
+    monkeypatch.setattr(orch, "_dispatch", _dispatch)
+
+
+def test_budget_exhausted_flag_clears_when_operator_moves_card_out_of_blocked(
+    tmp_path, monkeypatch
+):
+    """Moving a card out of Blocked releases its persisted budget flag.
+
+    A max_turns stop persists `issue_flags.budget_exhausted` and parks the
+    card in Blocked. The flag reloads on every start, and nothing cleared it,
+    so a card the operator moved back to Todo (`symphony board mv`, the web
+    API) was rejected as `budget_exhausted` forever. The live tracker state
+    decides instead: the move clears the persisted flag through
+    `clear_issue_flags` and the card dispatches. A fresh budget stop still
+    sets the flag.
+    """
+    cfg = _make_config(
+        max_concurrent=1,
+        active_states=("Todo", "In Progress"),
+        terminal_states=("Done", "Blocked"),
+        workflow_path=tmp_path / "WORKFLOW.md",
+        workspace_root=tmp_path / "ws",
+    )
+    blocked = _issue("MT-BUDGET-MOVED", state="Blocked")
+    moved = replace(blocked, state="Todo")
+    seed = RunRegistry(tmp_path / ".symphony" / "state.db", lease_ttl=timedelta(minutes=5))
+    seed.set_issue_flags(blocked.id, budget_exhausted=True)
+    seed.close()
+
+    orch = _orch()
+    orch._ensure_run_registry(cfg)  # restart: rehydrates the persisted flag
+    registry = orch._run_registry
+    assert registry is not None
+    assert blocked.id in orch._turn_budget_exhausted
+    board = {"issue": blocked}
+    dispatched: list[str] = []
+    _budget_guard_tick_harness(orch, cfg, board, dispatched, monkeypatch)
+
+    async def _run() -> None:
+        orch._loop = asyncio.get_running_loop()
+
+        # Parked in Blocked: the flag holds.
+        await orch._on_tick()
+        assert dispatched == []
+        flags = registry.get_issue_flags(blocked.id)
+        assert flags is not None and flags.budget_exhausted is True
+
+        # Operator moves the card back to Todo: flag cleared, card dispatches.
+        board["issue"] = moved
+        await orch._on_tick()
+        assert dispatched == [moved.identifier]
+        assert moved.id not in orch._turn_budget_exhausted
+        assert registry.get_issue_flags(moved.id) is None
+
+        # A worker that hits max_turns again still sets the flag, and it holds.
+        orch._mark_budget_exhausted(moved.id)
+        flags = registry.get_issue_flags(moved.id)
+        assert flags is not None and flags.budget_exhausted is True
+        await orch._on_tick()
+        assert dispatched == [moved.identifier]
+        assert moved.id in orch._turn_budget_exhausted
+
+    asyncio.run(_run())
+
+
+def test_budget_stop_own_park_does_not_release_its_flag(tmp_path, monkeypatch):
+    """The budget handler's own move to the parking state is not an operator move.
+
+    `_mark_budget_exhausted` runs before the handler parks the card, and a
+    tick can overlap the park. A candidate read that began before the park
+    landed still shows the pre-stop state. Counting it as a move would
+    release the flag on the handler's own transition and, with an active
+    parking state, re-dispatch the card in a budget loop.
+    """
+    cfg = _make_config(
+        max_concurrent=1,
+        active_states=("Todo", "In Progress", "Review"),
+        terminal_states=("Done", "Blocked"),
+        workflow_path=tmp_path / "WORKFLOW.md",
+        workspace_root=tmp_path / "ws",
+    )
+    working = _issue("MT-BUDGET-PARK", state="In Progress")
+    parked = replace(working, state="Review")
+    orch = _orch()
+    orch._ensure_run_registry(cfg)
+    board = {"issue": working}
+    dispatched: list[str] = []
+    _budget_guard_tick_harness(orch, cfg, board, dispatched, monkeypatch)
+    entry = RunningEntry(
+        issue=working,
+        started_at=datetime.now(timezone.utc),
+        retry_attempt=None,
+        worker_task=None,
+        workspace_path=tmp_path / "ws" / working.identifier,
+    )
+
+    def _update_state(_cfg, _issue_obj, target_state):
+        board["issue"] = replace(board["issue"], state=target_state)
+
+    monkeypatch.setattr(orch, "_tracker_call_update_state", _update_state)
+    monkeypatch.setattr(orch, "_tracker_call_append_note", lambda *_args: None)
+    fetch_candidates = orch._fetch_candidates
+
+    async def _fetch_overlapping_park(_cfg):
+        stale = await fetch_candidates(_cfg)
+        # The handler parks the card while this read is in flight.
+        assert await orch._persist_budget_exhausted_state(
+            cfg=cfg,
+            entry=entry,
+            issue_id=working.id,
+            target_state="Review",
+            budget_kind="max_turns",
+        )
+        return stale
+
+    async def _run() -> None:
+        orch._loop = asyncio.get_running_loop()
+        orch._mark_budget_exhausted(working.id)
+
+        # A tick sees the card before the handler parks it.
+        await orch._on_tick()
+        assert dispatched == []
+
+        # The park lands mid-read; the stale In Progress read is ignored.
+        monkeypatch.setattr(orch, "_fetch_candidates", _fetch_overlapping_park)
+        await orch._on_tick()
+        assert board["issue"] == parked
+        assert working.id in orch._turn_budget_exhausted
+        assert dispatched == []
+
+        # Settled in the active parking state: still held, never re-dispatched.
+        monkeypatch.setattr(orch, "_fetch_candidates", fetch_candidates)
+        await orch._on_tick()
+        assert working.id in orch._turn_budget_exhausted
+        assert dispatched == []
+        guard = orch._dispatch_state.turn_budget_guards[working.id]
+        assert guard.state == "review"
+
+    asyncio.run(_run())
+
+
 @pytest.mark.parametrize("resume_result", [True, False])
 def test_recovered_worker_resumes_or_starts_fresh_before_first_turn(
     monkeypatch, tmp_path, resume_result

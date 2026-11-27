@@ -697,6 +697,7 @@ class Orchestrator:
         self._pause_reasons.clear()
         self._pause_events.clear()
         self._turn_budget_exhausted.clear()
+        self._dispatch_state.turn_budget_guards.clear()
         self._lease_blocked.clear()
         self._blocked_rca_source_ids.clear()
         self._history_recovery_attempted.clear()
@@ -938,6 +939,7 @@ class Orchestrator:
 
     # -- dispatch.py ----------------------------------------------------
     _on_tick = dispatch._on_tick
+    _release_moved_budget_guards = dispatch._release_moved_budget_guards
     _dispatch_fifo_without_schedule_projection = dispatch._dispatch_fifo_without_schedule_projection
     _auto_promote_factory_ready = dispatch._auto_promote_factory_ready
     _sort_with_wait_age_bump = dispatch._sort_with_wait_age_bump

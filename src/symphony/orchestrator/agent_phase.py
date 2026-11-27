@@ -710,6 +710,10 @@ async def _persist_budget_exhausted_state(
         f"{entry.issue.state}. Symphony moved this ticket to {target_state} "
         f"to prevent automatic re-dispatch."
     )
+    # The move below is the budget stop itself, not an operator move: hold
+    # the flag's release check until the card has settled.
+    self._dispatch_state.begin_budget_park(issue_id)
+    persisted = False
     try:
         await asyncio.to_thread(
             self._tracker_call_update_state,
@@ -732,7 +736,7 @@ async def _persist_budget_exhausted_state(
             budget_kind=budget_kind,
         )
         self._clear_tracker_error(issue_id)
-        return True
+        persisted = True
     except Exception as persist_exc:
         # Lenient: the in-memory guard still prevents another dispatch in
         # this process; the log explains why restart persistence failed.
@@ -745,7 +749,11 @@ async def _persist_budget_exhausted_state(
             error=str(persist_exc),
         )
         self._record_tracker_error(issue_id, persist_exc)
-        return False
+    finally:
+        self._dispatch_state.end_budget_park(
+            issue_id, normalize_state(target_state) if persisted else None
+        )
+    return persisted
 
 
 async def _escalate_empty_response_loop(

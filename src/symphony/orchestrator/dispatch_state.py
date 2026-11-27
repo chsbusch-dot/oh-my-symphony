@@ -20,8 +20,34 @@ mutation behind these methods makes that explicit.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 
 from .entries import RetryEntry, RunningEntry
+
+
+@dataclass
+class BudgetGuard:
+    """Tracker state a turn-budget flag is pinned to.
+
+    A budget flag holds while the card stays where the budget stop left it.
+    Once an operator moves the card (`board mv`, the web API, the tracker's
+    own UI) the tick sees a different state and releases the flag.
+
+    - ``state``: normalized tracker state the card settled in, or None until
+      the first trustworthy read (rehydrated flags start here).
+    - ``armed_epoch``: reads that began before the flag was (re)armed are
+      stale; they may still show the pre-stop state.
+    - ``parking``: True while the budget handler is moving the card to its
+      parking state, so the handler's own transition never counts as an
+      operator move.
+    - ``in_candidates``: the last read came from the active candidate list.
+      A card that then drops out of the list is re-read once by id.
+    """
+
+    state: str | None = None
+    armed_epoch: int = 0
+    parking: bool = False
+    in_candidates: bool = False
 
 
 class DispatchState:
@@ -37,6 +63,8 @@ class DispatchState:
         self.retry: dict[str, RetryEntry] = {}
         self.persisted_retry_attempts: dict[str, int] = {}
         self.turn_budget_exhausted: set[str] = set()
+        self.turn_budget_guards: dict[str, BudgetGuard] = {}
+        self._budget_epoch = 0
 
     # ------------------------------------------------------------------
     # slot budget
@@ -119,6 +147,36 @@ class DispatchState:
         stale = self.claimed - keep
         self.claimed -= stale
         return stale
+
+    # ------------------------------------------------------------------
+    # turn-budget guards
+    # ------------------------------------------------------------------
+
+    def budget_epoch(self) -> int:
+        """Snapshot to take before a tracker read that judges budget flags."""
+        return self._budget_epoch
+
+    def arm_budget_guard(self, issue_id: str, state: str | None = None) -> None:
+        """(Re)pin the flag for `issue_id`; reads begun before now go stale."""
+        self._budget_epoch += 1
+        self.turn_budget_guards[issue_id] = BudgetGuard(
+            state=state, armed_epoch=self._budget_epoch
+        )
+
+    def begin_budget_park(self, issue_id: str) -> None:
+        """Hold off release judgments while the card moves to its parking state."""
+        if issue_id in self.turn_budget_exhausted:
+            self.turn_budget_guards.setdefault(issue_id, BudgetGuard()).parking = True
+
+    def end_budget_park(self, issue_id: str, parked_state: str | None) -> None:
+        """Re-arm against the parking state (None: learn it from the next read)."""
+        if issue_id in self.turn_budget_exhausted:
+            self.arm_budget_guard(issue_id, parked_state)
+
+    def release_budget_guard(self, issue_id: str) -> None:
+        """Forget the in-memory flag once its persisted row is cleared."""
+        self.turn_budget_exhausted.discard(issue_id)
+        self.turn_budget_guards.pop(issue_id, None)
 
     # ------------------------------------------------------------------
     # retry timers

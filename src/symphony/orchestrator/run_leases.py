@@ -604,24 +604,29 @@ def _clear_issue_flags(
     retry_attempt: bool = False,
     budget_exhausted: bool = False,
     paused: bool = False,
-) -> None:
+) -> bool:
+    """Clear persisted flags; False only when the registry write failed."""
     registry = self._run_registry
     if registry is None:
-        return
-    self._registry_guard(
-        "clear_issue_flags",
-        lambda: registry.clear_issue_flags(
+        return True
+
+    def _clear() -> bool:
+        registry.clear_issue_flags(
             issue_id,
             retry_attempt=retry_attempt,
             budget_exhausted=budget_exhausted,
             paused=paused,
-        ),
-        None,
-    )
+        )
+        return True
+
+    return bool(self._registry_guard("clear_issue_flags", _clear, False))
 
 
 def _mark_budget_exhausted(self: Orchestrator, issue_id: str) -> None:
     self._turn_budget_exhausted.add(issue_id)
+    # Pin the flag to wherever the card settles; an operator move off that
+    # state releases it (`_release_moved_budget_guards`).
+    self._dispatch_state.arm_budget_guard(issue_id)
     self._persisted_retry_attempts.pop(issue_id, None)
     self._set_issue_flags(issue_id, budget_exhausted=True, retry_attempt=None)
 
